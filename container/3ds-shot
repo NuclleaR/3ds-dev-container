@@ -1,0 +1,159 @@
+#!/bin/bash
+# Run a 3DS app in Azahar on a virtual display and drive it step by step.
+set -euo pipefail
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: 3ds-shot <app.3dsx|app.cxi> <step>...
+
+Steps run in order:
+  shot:FILE.png   save both screens as a 400x480 PNG (bottom screen starts at 40,240)
+  key:NAME        press A B X Y L R ZL ZR START SELECT, UP DOWN LEFT RIGHT (d-pad)
+                  or CUP CDOWN CLEFT CRIGHT (circle pad)
+  tap:X,Y         touch the bottom screen, X 0-319, Y 0-239
+  wait:SECONDS    let the app run
+  burst:N:SECONDS:DIR
+                  N screenshots, SECONDS apart, as DIR/1.png ... DIR/N.png (numbers padded
+                  to the width of N, so they sort); 3ds-sheet DIR sheet.png shows them all
+
+BOOT_WAIT (default 3) is the number of seconds to wait after the app starts.
+SDMC, a folder, is used as the SD card (sdmc:/), so a test can put files there and
+read what the app wrote; without it the SD card is empty and thrown away.
+EOF
+    exit 2
+}
+
+[[ $# -ge 2 ]] || usage
+app=$1
+shift
+[[ -f $app ]] || { echo "3ds-shot: no such file: $app" >&2; exit 1; }
+sdmc=''
+if [[ -n ${SDMC:-} ]]; then
+    mkdir -p "$SDMC"
+    sdmc=$(cd "$SDMC" && pwd)
+fi
+
+# Azahar's default keyboard bindings.
+declare -A keys=(
+    [A]=a [B]=s [X]=z [Y]=x [L]=q [R]=w [ZL]=1 [ZR]=2 [START]=m [SELECT]=n
+    [UP]=t [DOWN]=g [LEFT]=f [RIGHT]=h
+    [CUP]=Up [CDOWN]=Down [CLEFT]=Left [CRIGHT]=Right
+)
+
+for step in "$@"; do
+    case $step in
+        shot:?*) ;;
+        key:*) [[ -n ${step#key:} && -n ${keys[${step#key:}]:-} ]] || { echo "3ds-shot: unknown key: $step" >&2; exit 2; } ;;
+        tap:*)
+            if ! [[ $step =~ ^tap:([0-9]{1,3}),([0-9]{1,3})$ ]] ||
+                (( 10#${BASH_REMATCH[1]} >= 320 || 10#${BASH_REMATCH[2]} >= 240 )); then
+                echo "3ds-shot: bad tap: $step" >&2
+                exit 2
+            fi
+            ;;
+        wait:*) [[ $step =~ ^wait:[0-9]+(\.[0-9]+)?$ ]] || { echo "3ds-shot: bad wait: $step" >&2; exit 2; } ;;
+        burst:*)
+            if ! [[ $step =~ ^burst:([0-9]+):[0-9]+(\.[0-9]+)?:.+$ ]] || (( 10#${BASH_REMATCH[1]} == 0 )); then
+                echo "3ds-shot: bad burst: $step" >&2
+                exit 2
+            fi
+            ;;
+        *) echo "3ds-shot: unknown step: $step" >&2; usage ;;
+    esac
+done
+
+HOME=$(mktemp -d)
+export HOME LANG=C.UTF-8 QT_QPA_PLATFORM=xcb
+log=$HOME/azahar.log
+emulator='' xvfb=''
+cleanup() {
+    [[ -z $emulator ]] || kill -9 "$emulator" 2>/dev/null || true
+    [[ -z $xvfb ]] || kill "$xvfb" 2>/dev/null || true
+    rm -rf "$HOME"
+}
+trap cleanup EXIT
+
+mkdir -p "$HOME/.config/azahar-emu"
+cat >"$HOME/.config/azahar-emu/qt-config.ini" <<'EOF'
+[Miscellaneous]
+check_for_update_on_start=false
+check_for_update_on_start\default=false
+
+[UI]
+firstStart=false
+firstStart\default=false
+confirmClose=false
+confirmClose\default=false
+fullscreen=true
+fullscreen\default=false
+EOF
+
+# Azahar keeps the SD card in its data folder; point it at the caller's folder.
+if [[ -n $sdmc ]]; then
+    mkdir -p "$HOME/.local/share/azahar-emu"
+    ln -s "$sdmc" "$HOME/.local/share/azahar-emu/sdmc"
+fi
+
+# The display is exactly the size of the two screens, so a fullscreen window
+# needs no cropping.
+exec 3<>"$HOME/display"
+Xvfb -displayfd 3 -screen 0 400x480x24 -nolisten tcp >/dev/null 2>&1 &
+xvfb=$!
+for _ in {1..100}; do [[ -s $HOME/display ]] && break; sleep 0.1; done
+[[ -s $HOME/display ]] || { echo "3ds-shot: Xvfb did not start" >&2; exit 1; }
+DISPLAY=:$(head -1 "$HOME/display")
+export DISPLAY
+
+/opt/azahar/AppRun -f "$app" >"$log" 2>&1 &
+emulator=$!
+
+alive() {
+    kill -0 "$emulator" 2>/dev/null && return
+    echo "3ds-shot: the emulator exited:" >&2
+    tail -20 "$log" >&2
+    exit 1
+}
+
+# The window title gets " | <app name>" once the app is running.
+window=''
+for _ in {1..300}; do
+    alive
+    window=$(xdotool search --onlyvisible --name '^Azahar .*\|' 2>/dev/null | head -1 || true)
+    [[ -n $window ]] && break
+    sleep 0.1
+done
+if [[ -z $window ]]; then
+    echo "3ds-shot: the app did not start within 30 s" >&2
+    tail -20 "$log" >&2
+    exit 1
+fi
+# Without a window manager nothing places the fullscreen window at the corner.
+xdotool windowmove "$window" 0 0
+sleep "${BOOT_WAIT:-3}"
+
+for step in "$@"; do
+    alive
+    value=${step#*:}
+    case $step in
+        shot:*) import -window root "$value" ;;
+        key:*)
+            xdotool windowfocus "$window" keydown "${keys[$value]}" sleep 0.15 keyup "${keys[$value]}"
+            sleep 0.5
+            ;;
+        tap:*)
+            xdotool mousemove $((40 + 10#${value%,*})) $((240 + 10#${value#*,})) mousedown 1 sleep 0.15 mouseup 1
+            sleep 0.5
+            ;;
+        wait:*) sleep "$value" ;;
+        burst:*)
+            count=${value%%:*} rest=${value#*:}
+            every=${rest%%:*} dir=${rest#*:}
+            mkdir -p "$dir"
+            for ((i = 1; i <= 10#$count; i++)); do
+                import -window root "$dir/$(printf '%0*d' "${#count}" "$i").png"
+                if (( i < 10#$count )); then sleep "$every"; fi
+            done
+            ;;
+    esac
+done
+alive

@@ -1,0 +1,100 @@
+#!/bin/bash
+# Checks bin/3ds without a real container: fake podman/docker on PATH log how they are called.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo=$PWD
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# The only tools bin/3ds gets, so a real podman or docker on this machine is never found.
+mkdir -p "$work/sys"
+for tool in bash env id dirname basename cat; do ln -s "$(command -v "$tool")" "$work/sys/$tool"; done
+fail() { echo "FAIL: $*" >&2; exit 1; }
+ok() { echo "ok: $*"; }
+
+# make_engine <name>: a fake engine that logs "<name> <args>" and says the local image exists
+# only when HAS_LOCAL=1.
+make_engine() {
+    cat >"$work/bin/$1" <<EOF
+#!/bin/bash
+echo "$1 \$*" >>"$work/log"
+if [[ \$1 == image && \$2 == inspect ]]; then
+    [[ \${HAS_LOCAL:-0} == 1 && \$3 == localhost/3ds-dev ]]
+    exit
+fi
+exit 0
+EOF
+    chmod +x "$work/bin/$1"
+}
+
+# run <engines> [env...] -- <args>: run bin/3ds with only those engines on PATH, from a project folder.
+run() {
+    rm -rf "${work:?}/bin" "${work:?}/log"
+    mkdir -p "$work/bin" "$work/project"
+    for e in $1; do make_engine "$e"; done
+    shift
+    local env=()
+    while [[ $1 != -- ]]; do env+=("$1"); shift; done
+    shift
+    (cd "$work/project" && env -i PATH="$work/bin:$work/sys" HOME="$work" "${env[@]}" "$repo/bin/3ds" "$@") \
+        >"$work/out" 2>&1 && status=0 || status=$?
+    touch "$work/log"
+    # The engine's last "run" call, which has_run checks.
+    ran=$(grep -E '^(podman|docker) run ' "$work/log" | tail -1 || true)
+}
+
+# has_run <grep args...>: the last "run" call matches.
+has_run() { grep -q "$@" <<<"$ran"; }
+last_run() { echo "$ran"; }
+
+run "podman" -- make
+[[ $status == 0 ]] || fail "podman only: exit $status: $(cat "$work/out")"
+has_run '^podman run ' || fail "podman only: no podman run in: $(cat "$work/log")"
+has_run -- "-v $work/project:/work" || fail "podman only: the project is not mounted at /work"
+if has_run -- '--user'; then fail "podman only: rootless podman must not get --user"; fi
+has_run 'make$' || fail "podman only: the command is not passed on"
+ok "podman is used when it is the only engine"
+
+run "docker" -- make
+[[ $status == 0 ]] || fail "docker only: exit $status: $(cat "$work/out")"
+has_run '^docker run ' || fail "docker only: no docker run in: $(cat "$work/log")"
+has_run -- "--user $(id -u):$(id -g)" || fail "docker only: files would belong to root, no --user"
+ok "docker is used when it is the only engine, as the calling user"
+
+run "podman docker" -- make
+has_run '^podman run ' || fail "both: podman is not preferred"
+ok "podman is preferred when both are installed"
+
+run "podman docker" CONTAINER_ENGINE=docker -- make
+has_run '^docker run ' || fail "CONTAINER_ENGINE=docker is ignored"
+ok "CONTAINER_ENGINE picks the engine"
+
+run "" -- make
+[[ $status != 0 ]] || fail "no engine: exit 0"
+grep -qi 'podman or docker' "$work/out" || fail "no engine: unclear message: $(cat "$work/out")"
+ok "no engine is an error that says what to install"
+
+run "podman" HAS_LOCAL=1 -- make
+has_run ' localhost/3ds-dev make$' || fail "local image: not used: $(last_run)"
+grep -q '^podman pull' "$work/log" && fail "local image: pulled anyway"
+ok "a locally built image is used as it is"
+
+run "podman" HAS_LOCAL=0 -- make
+grep -q '^podman pull ghcr.io/nucllear/3ds-dev:latest' "$work/log" || fail "no local image: not pulled from GHCR: $(cat "$work/log")"
+has_run ' ghcr.io/nucllear/3ds-dev:latest make$' || fail "no local image: GHCR image not run"
+ok "without a local image the published one is pulled"
+
+run "podman" THREEDS_IMAGE=example/img:1 -- make
+has_run ' example/img:1 make$' || fail "THREEDS_IMAGE is ignored: $(last_run)"
+ok "THREEDS_IMAGE picks the image"
+
+run "podman" SDMC=build/sd -- 3ds-shot app.3dsx shot:a.png
+has_run -- '-e SDMC=build/sd' || fail "SDMC is not passed into the container: $(last_run)"
+ok "SDMC is passed into the container"
+
+run "podman" -- --build-image
+grep -q "^podman build -t localhost/3ds-dev -f $repo/container/Containerfile $repo/container" "$work/log" ||
+    fail "--build-image: wrong build: $(cat "$work/log")"
+ok "--build-image builds localhost/3ds-dev from container/"
+
+echo "all passed"

@@ -1,0 +1,11 @@
+#!/bin/bash
+# 3ds-sheet <dir> <sheet.png> [columns]: every PNG in dir on one labelled contact sheet,
+# in name order (3ds-shot's burst names sort), so a whole scenario is one picture to look at.
+set -euo pipefail
+[[ $# -ge 2 ]] || { echo "Usage: 3ds-sheet <dir> <sheet.png> [columns, default 8]" >&2; exit 2; }
+shopt -s nullglob
+shots=("$1"/*.png)
+[[ ${#shots[@]} -gt 0 ]] || { echo "3ds-sheet: no PNG files in $1" >&2; exit 1; }
+columns=${3:-8}
+(( ${#shots[@]} < columns )) && columns=${#shots[@]}
+montage -font DejaVu-Sans -label '%f' "${shots[@]}" -tile "${columns}x" -geometry 200x+4+4 "$2"
