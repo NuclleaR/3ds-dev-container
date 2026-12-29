@@ -8,6 +8,7 @@
 # THREEDS_IMAGE     the image to run; by default localhost/3ds-dev if it was built here,
 #                   else ghcr.io/nucllear/3ds-dev:latest (pulled on first use)
 # SDMC              a folder under the current directory to use as the emulator's SD card
+# BOOT_WAIT         seconds 3ds-shot waits after the app starts (default 3)
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -46,6 +47,7 @@ args+=(--security-opt label=disable -v "$PWD:/work")
 # or every file the build writes belongs to root.
 [[ $engine == docker ]] && args+=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
 [[ -n ${SDMC:-} ]] && args+=(-e "SDMC=$SDMC")
+[[ -n ${BOOT_WAIT:-} ]] && args+=(-e "BOOT_WAIT=$BOOT_WAIT")
 [[ $# -eq 0 ]] && set -- bash
 
 exec "$engine" "${args[@]}" "$image" "$@"

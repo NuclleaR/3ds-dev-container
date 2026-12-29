@@ -92,6 +92,12 @@ run "podman" SDMC=build/sd -- 3ds-shot app.3dsx shot:a.png
 has_run -- '-e SDMC=build/sd' || fail "SDMC is not passed into the container: $(last_run)"
 ok "SDMC is passed into the container"
 
+run "podman" BOOT_WAIT=20 -- 3ds-shot app.3dsx shot:a.png
+has_run -- '-e BOOT_WAIT=20' || fail "BOOT_WAIT is not passed into the container: $(last_run)"
+run "podman" -- 3ds-shot app.3dsx shot:a.png
+if has_run 'BOOT_WAIT'; then fail "BOOT_WAIT is passed although it is not set: $(last_run)"; fi
+ok "BOOT_WAIT is passed into the container"
+
 run "podman" -- --build-image
 grep -q "^podman build -t localhost/3ds-dev -f $repo/container/Containerfile $repo/container" "$work/log" ||
     fail "--build-image: wrong build: $(cat "$work/log")"
